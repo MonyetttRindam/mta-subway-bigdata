@@ -62,3 +62,18 @@ def run(settings: Settings, con: duckdb.DuckDBPyConnection, pg: psycopg.Connecti
                 pg.execute(f"TRUNCATE {table}")
                 n = _copy(pg, con, table, columns, lake.gold_file(settings, mart))
                 log.info("loaded %s (%s rows)", table, f"{n:,}")
+
+
+def load_gtfs_stops(pg: psycopg.Connection, rows: list[tuple[str, str, str, str, str]]) -> int:
+    """Replace dim_gtfs_stop atomically from the MTA station complex reference rows."""
+    if not rows:
+        return 0
+    with pg.transaction():
+        pg.execute("TRUNCATE dim_gtfs_stop")
+        with pg.cursor() as cur, cur.copy(
+            "COPY dim_gtfs_stop (stop_id, station_complex_id, stop_name, display_name, daytime_routes) FROM STDIN"
+        ) as copy:
+            for row in rows:
+                copy.write_row(row)
+    log.info("loaded dim_gtfs_stop (%d rows)", len(rows))
+    return len(rows)

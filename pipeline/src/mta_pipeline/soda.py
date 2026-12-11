@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ import pyarrow.csv as pacsv
 import requests
 
 RESOURCE = "https://data.ny.gov/resource/5wq4-mkjj"
+STATIONS_RESOURCE = "https://data.ny.gov/resource/5f5g-n3cz"
 
 SCHEMA = pa.schema([
     ("transit_timestamp", pa.timestamp("us")),
@@ -129,3 +131,20 @@ def fetch_day(day: dt.date, expected_rows: int, page_size: int = 500_000) -> pa.
         log.warning("%s: got %d rows, server has %d (attempt %d)", day, table.num_rows, expected_rows, attempt + 1)
         time.sleep(5 * (attempt + 1))
     raise RuntimeError(f"{day}: row count still differs from the server")
+
+
+def fetch_gtfs_stops() -> list[tuple[str, str, str, str, str]]:
+    """Fetch MTA Subway Stations and Complexes (5f5g-n3cz) and expand gtfs_stop_ids to one row per stop_id."""
+    rows = get(STATIONS_RESOURCE + ".json", {"$limit": 1000}).json()
+    stops: dict[str, tuple[str, str, str, str, str]] = {}
+    for row in rows:
+        complex_id = str(row.get("complex_id", "")).strip()
+        raw_stops = str(row.get("gtfs_stop_ids", "")).strip()
+        if not complex_id or not raw_stops:
+            continue
+        stop_name = str(row.get("stop_name") or row.get("display_name") or complex_id).strip()
+        display_name = str(row.get("display_name") or stop_name).strip()
+        routes = str(row.get("daytime_routes") or "").strip()
+        for stop_id in (part.strip() for part in re.split(r"[;,]", raw_stops) if part.strip()):
+            stops[stop_id] = (stop_id, complex_id, stop_name, display_name, routes)
+    return sorted(stops.values())

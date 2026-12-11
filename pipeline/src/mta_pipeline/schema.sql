@@ -105,3 +105,25 @@ CREATE TABLE IF NOT EXISTS ml_model (
     artifact     bytea NOT NULL,
     is_current   boolean NOT NULL DEFAULT false
 );
+
+-- Bridge between GTFS-RT stop_id (e.g. '127') and ridership station_complex_id (e.g. '611').
+-- Sourced from NY Open Data "MTA Subway Stations and Complexes" (5f5g-n3cz).
+CREATE TABLE IF NOT EXISTS dim_gtfs_stop (
+    stop_id             text PRIMARY KEY,
+    station_complex_id  text NOT NULL,
+    stop_name           text NOT NULL,
+    display_name        text NOT NULL,
+    daytime_routes      text NOT NULL
+);
+
+-- K-Means station profile clusters (k=3) and 80th-percentile peak thresholds, updated by train.py.
+CREATE TABLE IF NOT EXISTS mart_station_cluster (
+    station_complex_id  text PRIMARY KEY,
+    cluster_id          smallint NOT NULL,
+    cluster_name        text NOT NULL,
+    morning_share       double precision NOT NULL,
+    evening_share       double precision NOT NULL,
+    weekend_ratio       double precision NOT NULL,
+    peak_threshold      double precision NOT NULL,
+    updated_at          timestamptz NOT NULL
+);

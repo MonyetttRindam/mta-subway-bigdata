@@ -5,10 +5,21 @@ import argparse
 import logging
 import sys
 
-from . import db, ingest, lake, load, transform
+from . import db, ingest, lake, load, soda, transform
 from .config import Settings
 
 log = logging.getLogger("mta_pipeline")
+
+
+def _refresh_gtfs_stops(pg) -> None:
+    try:
+        load.load_gtfs_stops(pg, soda.fetch_gtfs_stops())
+    except Exception as error:
+        existing = pg.execute("SELECT count(*) FROM dim_gtfs_stop").fetchone()[0]
+        if existing:
+            log.warning("keeping %d existing dim_gtfs_stop rows (refresh failed: %s)", existing, error)
+        else:
+            log.warning("dim_gtfs_stop refresh failed: %s", error)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
             months |= {d.replace(day=1) for d in stored}
         built = transform.run(settings, con, stored, months)
         load.run(settings, con, pg, built)
+        _refresh_gtfs_stops(pg)
         db.finish_run(pg, run_id, "success", days, rows, [b.month for b in built])
         log.info("done: %d days fetched (%s rows), %d months built", days, f"{rows:,}", len(built))
         return 0

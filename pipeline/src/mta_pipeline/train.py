@@ -19,8 +19,9 @@ import joblib
 import numpy as np
 import pandas as pd
 from pandas.tseries.holiday import USFederalHolidayCalendar
+from sklearn.cluster import KMeans
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.metrics import f1_score, mean_absolute_error, r2_score
 
 from . import db, lake
 from .config import Settings
@@ -29,6 +30,8 @@ log = logging.getLogger("mta_pipeline.train")
 NAME = "ridership_hourly_hgb"
 FEATURES = ["station_mean", "profile_mean", "hour", "dow", "month", "is_holiday"]
 HOLDOUT_DAYS = 28
+PEAK_QUANTILE = 0.80
+CLUSTER_NAMES = {0: "Commercial core", 1: "Mixed and transfer hubs", 2: "Residential"}
 
 
 def station_hours(con, settings: Settings, days: int) -> pd.DataFrame:
@@ -73,13 +76,59 @@ def features(frame: pd.DataFrame, station_mean: pd.Series, profile: pd.Series) -
     return out[FEATURES]
 
 
+def peak_thresholds(frame: pd.DataFrame, quantile: float = PEAK_QUANTILE) -> pd.Series:
+    """Per-station hourly ridership threshold (80th percentile) defining peak hours."""
+    return frame.groupby("station")["r"].quantile(quantile)
+
+
+def station_clusters(frame: pd.DataFrame) -> pd.DataFrame:
+    """Segment stations into 3 K-Means profile clusters from 48 weekday/weekend hourly shares."""
+    piv = (
+        frame.groupby(["station", "day_type", "hour"], as_index=False)["r"]
+        .mean()
+        .pivot_table(index="station", columns=["day_type", "hour"], values="r", fill_value=0.0)
+    )
+    cols = pd.MultiIndex.from_product([["weekday", "weekend"], range(24)], names=["day_type", "hour"])
+    piv = piv.reindex(columns=cols, fill_value=0.0)
+    wd, we = piv["weekday"], piv["weekend"]
+    wd_sum = wd.sum(axis=1).replace(0, np.nan)
+    we_sum = we.sum(axis=1).replace(0, np.nan)
+    wd_share = wd.div(wd_sum, axis=0).fillna(0.0)
+    we_share = we.div(we_sum, axis=0).fillna(0.0)
+    x = np.hstack([wd_share.to_numpy(), we_share.to_numpy()])
+
+    k = min(len(CLUSTER_NAMES), len(piv))
+    if k < 2:
+        raw_labels = np.zeros(len(piv), dtype=int)
+    else:
+        raw_labels = KMeans(n_clusters=k, n_init=20, random_state=0).fit_predict(x)
+
+    morning = 100.0 * wd_share[[6, 7, 8, 9]].sum(axis=1)
+    evening = 100.0 * wd_share[[16, 17, 18, 19]].sum(axis=1)
+    weekend_ratio = (100.0 * we.sum(axis=1) / wd_sum).fillna(0.0)
+
+    # Order clusters by ascending weekday morning share so names stay stable across runs.
+    order = pd.Series(morning.to_numpy()).groupby(raw_labels).mean().sort_values().index
+    remap = {int(raw): idx for idx, raw in enumerate(order)}
+    cluster_ids = [remap[int(lbl)] for lbl in raw_labels]
+
+    return pd.DataFrame({
+        "station_complex_id": piv.index,
+        "cluster_id": cluster_ids,
+        "cluster_name": [CLUSTER_NAMES.get(cid, f"Cluster {cid}") for cid in cluster_ids],
+        "morning_share": morning.to_numpy(),
+        "evening_share": evening.to_numpy(),
+        "weekend_ratio": weekend_ratio.to_numpy(),
+    }).set_index("station_complex_id")
+
+
 def fit(x: pd.DataFrame, y: pd.Series) -> HistGradientBoostingRegressor:
     model = HistGradientBoostingRegressor(loss="poisson", max_iter=300, learning_rate=0.1,
                                           max_leaf_nodes=63, l2_regularization=1.0, random_state=0)
     return model.fit(x, y)
 
 
-def save(settings: Settings, pg, artifact: dict, blob: bytes) -> None:
+def save(settings: Settings, pg, artifact: dict, blob: bytes, clusters: pd.DataFrame) -> None:
     stamp = artifact["trained_at"].strftime("%Y%m%dT%H%M%SZ")
     if settings.on_s3:
         import boto3  # only needed in the cluster
@@ -104,6 +153,18 @@ def save(settings: Settings, pg, artifact: dict, blob: bytes) -> None:
         # Keep the five newest models of this name.
         pg.execute("DELETE FROM ml_model WHERE name = %s AND model_id NOT IN "
                    "(SELECT model_id FROM ml_model WHERE name = %s ORDER BY trained_at DESC LIMIT 5)", (NAME, NAME))
+        pg.execute("TRUNCATE mart_station_cluster")
+        with pg.cursor() as cur, cur.copy(
+            "COPY mart_station_cluster (station_complex_id, cluster_id, cluster_name, morning_share, "
+            "evening_share, weekend_ratio, peak_threshold, updated_at) FROM STDIN"
+        ) as copy:
+            trained_at = artifact["trained_at"]
+            for sid, row in clusters.iterrows():
+                copy.write_row((
+                    str(sid), int(row["cluster_id"]), str(row["cluster_name"]),
+                    float(row["morning_share"]), float(row["evening_share"]),
+                    float(row["weekend_ratio"]), float(row["peak_threshold"]), trained_at,
+                ))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,33 +186,41 @@ def main(argv: list[str] | None = None) -> int:
     cutoff = frame["ts"].max() - pd.Timedelta(days=HOLDOUT_DAYS)
     train, test = frame[frame["ts"] <= cutoff], frame[frame["ts"] > cutoff]
     sm, prof = lookups(train)
+    train_peaks = peak_thresholds(train)
     model = fit(features(train, sm, prof), train["r"])
     x_test = features(test, sm, prof)
     pred = model.predict(x_test)
+    test_thr = test["station"].map(train_peaks).to_numpy()
+    y_peak = (test["r"].to_numpy() >= test_thr).astype(int)
+    p_peak = (pred >= test_thr).astype(int)
     metrics = {
         "holdout_days": HOLDOUT_DAYS,
         "mae": round(float(mean_absolute_error(test["r"], pred)), 2),
         "r2": round(float(r2_score(test["r"], pred)), 4),
         "baseline_profile_mae": round(float(mean_absolute_error(test["r"], x_test["profile_mean"])), 2),
+        "peak_f1": round(float(f1_score(y_peak, p_peak, zero_division=0)), 4),
         "train_rows": int(len(train)), "test_rows": int(len(test)),
     }
     log.info("holdout metrics: %s", metrics)
 
-    # Final model on all rows.
+    # Final model, peak thresholds, and K-Means station clusters on all rows.
     sm, prof = lookups(frame)
+    peaks = peak_thresholds(frame)
+    clusters = station_clusters(frame).assign(peak_threshold=peaks).fillna({"peak_threshold": 0.0})
     model = fit(features(frame, sm, prof), frame["r"])
     names = con.execute(f"SELECT station_complex_id, arg_max(station_complex, transit_timestamp) "
                         f"FROM read_parquet('{lake.silver_glob(settings)}') GROUP BY ALL").fetchall()
     artifact = {
         "name": NAME, "model": model, "features": FEATURES, "station_mean": sm, "profile": prof,
-        "station_names": dict(names), "metrics": metrics,
+        "peak_threshold": peaks, "station_cluster": clusters["cluster_name"].to_dict(),
+        "cluster_names": CLUSTER_NAMES, "station_names": dict(names), "metrics": metrics,
         "trained_at": dt.datetime.now(dt.timezone.utc),
         "data_start": frame["ts"].min().to_pydatetime(), "data_end": frame["ts"].max().to_pydatetime(),
     }
     buffer = io.BytesIO()
     joblib.dump(artifact, buffer, compress=3)
-    save(settings, pg, artifact, buffer.getvalue())
-    log.info("saved model (%s KB)", f"{len(buffer.getvalue()) // 1024:,}")
+    save(settings, pg, artifact, buffer.getvalue(), clusters)
+    log.info("saved model (%s KB) and %d station clusters", f"{len(buffer.getvalue()) // 1024:,}", len(clusters))
     return 0
 
 
