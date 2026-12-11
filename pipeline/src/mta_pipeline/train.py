@@ -182,8 +182,9 @@ def main(argv: list[str] | None = None) -> int:
     log.info("training frame: %s rows, %s stations, %s to %s", f"{len(frame):,}", frame["station"].nunique(),
              frame["ts"].min(), frame["ts"].max())
 
-    # Evaluate on the last four weeks with lookups from the earlier weeks only.
-    cutoff = frame["ts"].max() - pd.Timedelta(days=HOLDOUT_DAYS)
+    # Evaluate on the last four weeks (or up to 20% of the window for short preview runs).
+    holdout_days = min(HOLDOUT_DAYS, max(1, args.days // 5))
+    cutoff = frame["ts"].max() - pd.Timedelta(days=holdout_days)
     train, test = frame[frame["ts"] <= cutoff], frame[frame["ts"] > cutoff]
     sm, prof = lookups(train)
     train_peaks = peak_thresholds(train)
@@ -194,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     y_peak = (test["r"].to_numpy() >= test_thr).astype(int)
     p_peak = (pred >= test_thr).astype(int)
     metrics = {
-        "holdout_days": HOLDOUT_DAYS,
+        "holdout_days": holdout_days,
         "mae": round(float(mean_absolute_error(test["r"], pred)), 2),
         "r2": round(float(r2_score(test["r"], pred)), 4),
         "baseline_profile_mae": round(float(mean_absolute_error(test["r"], x_test["profile_mean"])), 2),

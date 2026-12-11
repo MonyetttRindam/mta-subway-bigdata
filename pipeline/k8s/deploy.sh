@@ -3,11 +3,11 @@
 # The app needs the Secret mta-app-db (read-only PostgreSQL account) to exist first.
 set -eu
 cd "$(dirname "$0")/.."
-find src -name __pycache__ -prune -exec rm -rf {} +
+find src app -name __pycache__ -prune -exec rm -rf {} +
 kubectl -n mta-pipeline create configmap mta-pipeline-code \
   --from-file=src/mta_pipeline/ --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n mta-pipeline create configmap mta-app-code \
-  --from-file=app/streamlit_app.py --dry-run=client -o yaml | kubectl apply -f -
+  --from-file=app/ --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f k8s/batch-elt.yaml -f k8s/train.yaml
 if kubectl -n mta-pipeline get secret mta-app-db >/dev/null 2>&1; then
   kubectl apply -f k8s/app.yaml

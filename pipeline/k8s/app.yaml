@@ -24,6 +24,9 @@ spec:
           scikit-learn==1.9.1 pandas==3.1.1 numpy==2.5.4 joblib==1.6.0
           && exec streamlit run /app/streamlit_app.py --server.port=8501 --server.address=0.0.0.0
           --server.headless=true --browser.gatherUsageStats=false
+          --theme.base=light --theme.primaryColor=#E11D48
+          --theme.backgroundColor=#FFFFFF --theme.secondaryBackgroundColor=#F8FAFC
+          --theme.textColor=#0F172A
         ports: [{ containerPort: 8501, name: http }]
         env:
         - { name: PGHOST, value: "postgres.db.svc.cluster.local" }
